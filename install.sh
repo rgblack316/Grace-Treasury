@@ -230,6 +230,12 @@ fi
 # Build and start
 # ------------------------------------------------------------
 
+# Record which version is installed (Settings > Updates), and create the folders the
+# one-click updater uses before the containers start.
+printf '\n# Installed version (updated by upgrade.sh)\nAPP_VERSION=%s\n' "$(git rev-parse --short HEAD)" >> .env
+mkdir -p control/inbox control/status
+if [ "${EUID}" -eq 0 ]; then chown -R "$TARGET_USER":"$TARGET_USER" control; fi
+
 log "Building and starting Grace Treasury..."
 docker_cmd compose up -d --build
 
@@ -259,6 +265,9 @@ echo "    http://localhost:8080"
 echo
 echo "For a remote server, replace localhost with the server's IP address or hostname,"
 echo "and update CORS_ORIGINS in $INSTALL_DIR/.env to match, then run: docker compose up -d --build"
+echo
+# One-click updates from Settings > Updates.
+./install-updater.sh || true
 echo
 echo "IMPORTANT: The user '$TARGET_USER' was added to the docker group."
 echo "Log out and back in (or start a new SSH session) before running Docker without sudo."

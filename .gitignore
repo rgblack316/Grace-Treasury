@@ -109,5 +109,7 @@ auth_testing.md
 !env.example
 backups/
 backend/backups/
+# One-click updater request/status files (created on the server)
+control/
 *.pem
 *.key
