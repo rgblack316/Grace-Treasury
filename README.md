@@ -100,6 +100,22 @@ Run it as your normal user. It uses `sudo` for Docker itself when needed. It upg
 lives in, so it works from any folder (e.g. `/home/you/grace-treasury/upgrade.sh`), and still finds the
 right install if you do run it with `sudo`.
 
+#### Updating from the app (Settings → Updates)
+
+Administrators can check for and install updates from **Settings → Updates** instead of the command
+line. The button doesn't rebuild anything itself: it leaves a request in `control/inbox`, and a small
+service on the server (`grace-treasury-updater`) runs `./upgrade.sh` for it, writing progress to
+`control/status`. The pre-upgrade database backup is made exactly as on the command line, and the app
+is unavailable for a minute or two while it restarts.
+
+`install.sh` and `upgrade.sh` set the service up (they ask for your `sudo` password once). To set it up
+by hand: `sudo ./install-updater.sh`. Its log: `journalctl -u grace-treasury-updater`. To remove it:
+`sudo systemctl disable --now grace-treasury-updater`.
+
+The app container can only write to `control/inbox`; `control/status` is owned by root and mounted
+read-only, and nothing in the request file is ever run. Set `UPDATE_BRANCH` or `GITHUB_REPO` in `.env`
+to follow a different branch or fork.
+
 > The scripts default to cloning `https://github.com/rgblack316/Grace-Treasury.git`. Override with
 > `REPO_URL=... bash install.sh` if your repository lives elsewhere. `APP_DIR=... ./upgrade.sh` points
 > the upgrade at a different install folder.

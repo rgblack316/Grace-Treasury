@@ -21,7 +21,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Plus, Pencil, Trash2, Save, Download, Upload, ShieldCheck, Loader2, AlertTriangle, Mail, Send, Lock, Unlock, RefreshCw, LogOut, History } from "lucide-react";
+import { Plus, Pencil, Trash2, Save, Download, Upload, ShieldCheck, Loader2, AlertTriangle, Mail, Send, Lock, Unlock, RefreshCw, LogOut, History, CheckCircle2, ArrowUpCircle } from "lucide-react";
 
 const PW_HINT = "At least 12 characters with uppercase, lowercase, a number, and a symbol.";
 const strongPw = (p) => p.length >= 12 && /[A-Z]/.test(p) && /[a-z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p);
@@ -37,7 +37,7 @@ export default function Settings() {
   if (canSettings) available.push("accounts", "funds", "categories", "payees", "church");
   if (canUsers) available.push("roles", "users");
   if (canData) available.push("backup");
-  if (isAdmin) available.push("security");
+  if (isAdmin) available.push("security", "updates");
   const first = available[0] || "none";
 
   return (
@@ -61,6 +61,7 @@ export default function Settings() {
             {canUsers && <TabsTrigger value="users" data-testid="settings-tab-users">Users</TabsTrigger>}
             {canData && <TabsTrigger value="backup" data-testid="settings-tab-backup">Backup & Restore</TabsTrigger>}
             {isAdmin && <TabsTrigger value="security" data-testid="settings-tab-security">Security</TabsTrigger>}
+            {isAdmin && <TabsTrigger value="updates" data-testid="settings-tab-updates">Updates</TabsTrigger>}
           </TabsList>
 
           {canSettings && <TabsContent value="accounts"><AccountsTab /></TabsContent>}
@@ -72,6 +73,7 @@ export default function Settings() {
           {canUsers && <TabsContent value="users"><UsersTab me={user} /></TabsContent>}
           {canData && <TabsContent value="backup"><BackupTab /></TabsContent>}
           {isAdmin && <TabsContent value="security"><SecurityTab /><DataCheckCard /><AuditLog /></TabsContent>}
+          {isAdmin && <TabsContent value="updates"><UpdatesTab /></TabsContent>}
         </Tabs>
       )}
     </div>
@@ -393,6 +395,7 @@ const AUDIT_LABELS = {
   "backup.email": "Emailed a backup",
   "data.export": "Downloaded a backup",
   "data.restore": "Restored from backup",
+  "system.update_requested": "Requested an app update",
 };
 
 function DataCheckCard() {
@@ -1036,6 +1039,173 @@ function BackupTab() {
             </div>
           )}
           <AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={doRestoreServer} className="bg-destructive hover:bg-destructive/90" data-testid="confirm-restore-server">Yes, restore</AlertDialogAction></AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+function UpdatesTab() {
+  const [info, setInfo] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [restarting, setRestarting] = useState(false); // app unreachable while it rebuilds
+  const [finished, setFinished] = useState(null); // "success" | "failed" after an update we watched
+
+  const load = () => api.get("/system/update").then((r) => { setInfo(r.data); setRestarting(false); return r.data; });
+
+  useEffect(() => {
+    load().catch((e) => toast.error(formatApiErrorDetail(e.response?.data?.detail)));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const busy = restarting || ["queued", "running"].includes(info?.state?.state);
+
+  // While an update is queued or running, poll. The app goes away while it rebuilds;
+  // treat errors as "restarting" and keep trying.
+  useEffect(() => {
+    if (!busy) return undefined;
+    const t = setInterval(() => {
+      load()
+        .then((d) => {
+          const st = d.state?.state;
+          if (st === "success" || st === "failed") setFinished(st);
+        })
+        .catch(() => setRestarting(true));
+    }, 3000);
+    return () => clearInterval(t);
+  }, [busy]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const check = async () => {
+    setChecking(true);
+    try {
+      const r = await api.post("/system/update/check");
+      setInfo((i) => ({ ...i, check: r.data }));
+      if (r.data.error) toast.error(r.data.error);
+    } catch (e) { toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { setChecking(false); }
+  };
+
+  const start = async () => {
+    setConfirmOpen(false);
+    setStarting(true);
+    setFinished(null);
+    try {
+      await api.post("/system/update");
+      toast.success("Update started");
+      await load();
+    } catch (e) { toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { setStarting(false); }
+  };
+
+  if (!info) {
+    return <Card className="p-6 mt-4 text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</Card>;
+  }
+
+  const c = info.check || {};
+  const st = info.state || {};
+  const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
+
+  return (
+    <div className="space-y-4 mt-4" data-testid="updates-tab">
+      <Card className="p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="font-serif text-lg font-semibold text-slate-900">App Updates</h3>
+            <p className="text-sm text-muted-foreground">
+              Installed version: <span className="font-mono" data-testid="update-version">{info.version}</span>
+              {c.latest && c.latest !== info.version && <> · Latest: <span className="font-mono">{c.latest}</span></>}
+            </p>
+            {c.checked_at && <p className="text-xs text-muted-foreground mt-1">Last checked {when(c.checked_at)}</p>}
+          </div>
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={check} disabled={checking || busy} data-testid="update-check">
+              {checking ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}Check for updates
+            </Button>
+            <Button onClick={() => setConfirmOpen(true)} disabled={busy || starting || !st.watcher_alive || (c.known && !c.update_available && !c.error)} data-testid="update-now">
+              {starting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <ArrowUpCircle className="h-4 w-4 mr-2" />}Update now
+            </Button>
+          </div>
+        </div>
+
+        <div className="mt-4 text-sm" data-testid="update-summary">
+          {c.error ? (
+            <p className="text-amber-700 flex items-center gap-2"><AlertTriangle className="h-4 w-4" />{c.error}</p>
+          ) : c.update_available ? (
+            <div>
+              <p className="font-medium text-slate-900">
+                An update is available.{c.changes?.length > 0 && " What's new:"}
+              </p>
+              {c.changes?.length > 0 && (
+                <ul className="list-disc ml-5 mt-2 space-y-0.5 text-slate-700" data-testid="update-changes">
+                  {c.changes.map((m, i) => <li key={i}>{m}</li>)}
+                </ul>
+              )}
+            </div>
+          ) : c.known === false ? (
+            <p className="text-muted-foreground">This install hasn't recorded its version yet. Run <code>./upgrade.sh</code> once on the server.</p>
+          ) : (
+            <p className="text-emerald-700 flex items-center gap-2"><CheckCircle2 className="h-4 w-4" />Grace Treasury is up to date.</p>
+          )}
+        </div>
+      </Card>
+
+      {busy && (
+        <Card className="p-5 border-blue-200 bg-blue-50" data-testid="update-progress">
+          <p className="font-medium text-blue-900 flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />
+            {restarting ? "Restarting Grace Treasury…" : st.state === "queued" ? "Update requested, starting…" : "Updating…"}
+          </p>
+          <p className="text-sm text-blue-800 mt-1">
+            A database backup is made first. The app will be unavailable for a minute or two. Leave this page open.
+          </p>
+        </Card>
+      )}
+
+      {!busy && finished === "success" && (
+        <Card className="p-5 border-emerald-200 bg-emerald-50" data-testid="update-done">
+          <p className="font-medium text-emerald-900 flex items-center gap-2"><CheckCircle2 className="h-4 w-4" />{st.message || "Update complete."}</p>
+          <Button className="mt-3" onClick={() => window.location.reload()} data-testid="update-reload">Reload page</Button>
+        </Card>
+      )}
+
+      <Card className="p-5">
+        <h3 className="font-serif text-lg font-semibold text-slate-900">Updater service</h3>
+        {st.watcher_alive ? (
+          <p className="text-sm text-emerald-700 mt-1 flex items-center gap-2" data-testid="watcher-status"><CheckCircle2 className="h-4 w-4" />Running</p>
+        ) : (
+          <div className="text-sm mt-1" data-testid="watcher-status">
+            <p className="text-amber-700 flex items-center gap-2"><AlertTriangle className="h-4 w-4" />Not running, so updates can't be started from here.</p>
+            <p className="text-muted-foreground mt-1">On the server, in the Grace Treasury folder, run <code>sudo ./install-updater.sh</code> (or <code>./upgrade.sh</code>, which sets it up).</p>
+          </div>
+        )}
+        {st.state && !["idle", "queued", "running"].includes(st.state) && (
+          <div className="text-sm mt-3" data-testid="last-update">
+            <p>
+              Last update: {st.state === "success" ? <Badge className="bg-emerald-100 text-emerald-800 hover:bg-emerald-100">Succeeded</Badge> : <Badge variant="destructive">Failed</Badge>}
+              {st.finished_at && <span className="text-muted-foreground"> · {when(st.finished_at)}</span>}
+              {st.requested_by && <span className="text-muted-foreground"> · by {st.requested_by}</span>}
+            </p>
+            {st.message && <p className="text-muted-foreground mt-1">{st.message}</p>}
+            {st.log_tail && (
+              <pre className="mt-2 max-h-64 overflow-auto rounded bg-slate-900 text-slate-100 text-xs p-3 whitespace-pre-wrap" data-testid="update-log">{st.log_tail}</pre>
+            )}
+          </div>
+        )}
+      </Card>
+
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Update Grace Treasury now?</AlertDialogTitle>
+            <AlertDialogDescription>
+              A database backup is made first, then the app downloads the update and rebuilds. Everyone will be unable to use
+              Grace Treasury for a minute or two. Their work in progress may be lost, so pick a quiet time.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={start} data-testid="confirm-update">Update now</AlertDialogAction>
+          </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </div>

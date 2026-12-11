@@ -16,6 +16,8 @@ from contextlib import asynccontextmanager
 import csv
 import json
 import glob
+import urllib.request
+import urllib.error
 import asyncio
 import smtplib
 import socket
@@ -803,6 +805,154 @@ async def clear_login_lock(data: LoginClearInput, request: Request, user: dict =
     logger.info(f"Login lock cleared by {user['email']}: email={data.email} ip={data.ip}")
     await audit(user, "login.unlock", {"email": data.email or ""}, f"IP: {data.ip}" if data.ip else "", request)
     return {"ok": True, "cleared": res.modified_count}
+
+
+# ----------------------------- Software updates (Settings > Updates) -----------------------------
+# The app can't rebuild its own containers, so the work is split:
+#   - the app checks GitHub for newer commits and, when an admin asks, drops a request file
+#     into control/inbox (the only control folder it can write to);
+#   - the updater service on the server (upgrade-watch.sh, installed by install-updater.sh)
+#     sees the request, runs ./upgrade.sh, and writes progress to control/status, which is
+#     mounted read-only into this container. It also touches status/watcher.alive.
+CONTROL_DIR = os.environ.get("CONTROL_DIR", "/data/control")
+UPDATE_INBOX = os.path.join(CONTROL_DIR, "inbox")
+UPDATE_STATUS_DIR = os.path.join(CONTROL_DIR, "status")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "rgblack316/Grace-Treasury").strip("/")
+GITHUB_API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+UPDATE_BRANCH = os.environ.get("UPDATE_BRANCH", "main")
+UPDATE_CHECK_CACHE_SECONDS = 3600
+WATCHER_MAX_AGE_SECONDS = 120
+_update_cache: dict = {}
+
+
+def app_version() -> str:
+    """The commit this install runs (upgrade.sh records it in .env as APP_VERSION)."""
+    return (os.environ.get("APP_VERSION") or "").strip() or "unknown"
+
+
+def _is_sha(v: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{7,40}", v or ""))
+
+
+def _github_get(path: str, accept: str = "application/vnd.github+json"):
+    req = urllib.request.Request(f"{GITHUB_API}{path}", headers={"Accept": accept, "User-Agent": "grace-treasury"})
+    with urllib.request.urlopen(req, timeout=10) as r:  # noqa: S310 (fixed https API URL)
+        return r.status, r.read()
+
+
+def _check_github(current: str) -> dict:
+    out = {"current": current, "known": _is_sha(current), "update_available": False, "behind_by": 0,
+           "changes": [], "latest": None, "checked_at": now_iso(), "error": None}
+    try:
+        if out["known"]:
+            status, body = _github_get(f"/repos/{GITHUB_REPO}/compare/{current}...{UPDATE_BRANCH}")
+            data = json.loads(body)
+            commits = data.get("commits") or []
+            out["behind_by"] = int(data.get("ahead_by") or 0)
+            out["latest"] = commits[-1]["sha"][:7] if commits else current[:7]
+            out["changes"] = [((c.get("commit") or {}).get("message") or "").split("\n")[0][:140]
+                              for c in reversed(commits[-40:]) if len(c.get("parents") or []) < 2][:15]
+            out["changes"] = [c for c in out["changes"] if c]
+            out["update_available"] = out["behind_by"] > 0
+        else:
+            status, body = _github_get(f"/repos/{GITHUB_REPO}/commits/{UPDATE_BRANCH}", "application/vnd.github.sha")
+            out["latest"] = body.decode("utf-8", "replace").strip()[:7]
+            out["update_available"] = True  # can't compare an unknown version; updating brings it to the latest
+    except urllib.error.HTTPError as e:
+        out["error"] = ("This version isn't on GitHub, so it can't be compared." if e.code == 404
+                        else f"GitHub answered {e.code}. Try again later.")
+    except Exception as e:  # network trouble, timeouts, bad JSON
+        logger.warning(f"Update check failed: {e}")
+        out["error"] = "Couldn't reach GitHub to check for updates."
+    return out
+
+
+async def check_for_update(force: bool = False) -> dict:
+    current = app_version()
+    cached = _update_cache.get("data")
+    if (not force and cached and _update_cache.get("version") == current
+            and (datetime.now(timezone.utc).timestamp() - _update_cache["at"]) < UPDATE_CHECK_CACHE_SECONDS):
+        return cached
+    data = await asyncio.to_thread(_check_github, current)
+    if not data["error"]:  # only good answers are kept; failures are retried next time
+        _update_cache.update(data=data, version=current, at=datetime.now(timezone.utc).timestamp())
+    return data
+
+
+def _read_small_file(path: str, limit: int = 64 * 1024) -> Optional[str]:
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def update_state() -> dict:
+    raw = _read_small_file(os.path.join(UPDATE_STATUS_DIR, "upgrade.status")) or "{}"
+    try:
+        st = json.loads(raw)
+        if not isinstance(st, dict):
+            st = {}
+    except ValueError:
+        st = {}
+    state = st.get("state") if st.get("state") in ("running", "success", "failed") else "idle"
+    queued = os.path.isfile(os.path.join(UPDATE_INBOX, "upgrade.request"))
+    if queued and state != "running":
+        state = "queued"
+    try:
+        alive = (datetime.now(timezone.utc).timestamp()
+                 - os.stat(os.path.join(UPDATE_STATUS_DIR, "watcher.alive")).st_mtime) < WATCHER_MAX_AGE_SECONDS
+    except OSError:
+        alive = False
+    log_tail = None
+    if state == "failed":
+        log = _read_small_file(os.path.join(UPDATE_STATUS_DIR, "upgrade.log"), 256 * 1024) or ""
+        log_tail = "\n".join(log.splitlines()[-40:]) or None
+    s = lambda k: st.get(k) if isinstance(st.get(k), str) and st.get(k) else None  # noqa: E731
+    return {
+        "state": state,
+        "message": "Update requested. The updater will start it within a few seconds." if state == "queued" else s("message"),
+        "requested_by": s("requested_by"), "started_at": s("started_at"), "finished_at": s("finished_at"),
+        "revision_before": s("revision_before"), "revision_after": s("revision_after"),
+        "watcher_alive": alive, "inbox_writable": os.access(UPDATE_INBOX, os.W_OK), "log_tail": log_tail,
+    }
+
+
+@api_router.get("/system/update")
+async def get_update_info(user: dict = Depends(require_admin)):
+    return {"version": app_version(), "repo": GITHUB_REPO, "branch": UPDATE_BRANCH,
+            "check": await check_for_update(), "state": update_state()}
+
+
+@api_router.post("/system/update/check")
+async def recheck_for_update(user: dict = Depends(require_admin)):
+    return {"version": app_version(), "repo": GITHUB_REPO, "branch": UPDATE_BRANCH,
+            "check": await check_for_update(force=True), "state": update_state()}
+
+
+@api_router.post("/system/update")
+async def request_update(request: Request, user: dict = Depends(require_admin)):
+    """Ask the updater service on the server to run upgrade.sh. Asking again while one is
+    waiting or running changes nothing."""
+    st = update_state()
+    if st["state"] in ("queued", "running") and st["watcher_alive"]:
+        return {"queued": False, "state": st}
+    if not st["watcher_alive"]:
+        raise HTTPException(status_code=409, detail="The updater service on the server isn't running. On the server, "
+                                                    "run \"sudo ./install-updater.sh\" once in the Grace Treasury folder, "
+                                                    "or update with ./upgrade.sh.")
+    if not st["inbox_writable"]:
+        raise HTTPException(status_code=503, detail="The app can't reach the updater's request folder. Run ./upgrade.sh "
+                                                    "on the server once to set it up.")
+    body = json.dumps({"requested_at": now_iso(), "requested_by": user.get("email", "")})
+    tmp = os.path.join(UPDATE_INBOX, f".upgrade.request.{os.getpid()}")
+    with open(tmp, "w") as f:
+        f.write(body)
+    os.replace(tmp, os.path.join(UPDATE_INBOX, "upgrade.request"))
+    await audit(user, "system.update_requested", None, f"From version {app_version()}", request)
+    return {"queued": True, "state": update_state()}
 
 
 @api_router.get("/security/audit")

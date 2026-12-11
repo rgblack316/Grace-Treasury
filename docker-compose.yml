@@ -23,9 +23,19 @@ services:
       - SETUP_CODE=${SETUP_CODE:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8080}
       - BACKUP_DIR=/data/backups
+      # Settings > Updates: the version this install runs (upgrade.sh records it) and where to
+      # look for newer ones.
+      - APP_VERSION=${APP_VERSION:-}
+      - GITHUB_REPO=${GITHUB_REPO:-rgblack316/Grace-Treasury}
+      - UPDATE_BRANCH=${UPDATE_BRANCH:-main}
+      - CONTROL_DIR=/data/control
     volumes:
       # Nightly database backups land here. Change the left side to any folder you like.
       - ./backups:/data/backups
+      # One-click updates (see upgrade-watch.sh): the app can only drop requests into inbox;
+      # the updater service writes progress to status, which the app can only read.
+      - ./control/inbox:/data/control/inbox
+      - ./control/status:/data/control/status:ro
     # "treasury" for the web side (and sending email); "database" to reach MongoDB.
     networks:
       - treasury

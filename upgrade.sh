@@ -57,6 +57,29 @@ git() {
   fi
 }
 
+# Set KEY=value in .env, keeping the file's owner and permissions (this may run as root).
+set_env() {
+  local key="$1" value="$2" tmp
+  if grep -q "^$key=" .env; then
+    tmp="$(mktemp)"
+    awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 { print k "=" v; next } { print }' .env > "$tmp"
+    cat "$tmp" > .env
+    rm -f "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$value" >> .env
+  fi
+}
+
+# Folders for one-click updates (Settings > Updates): the app may only write to inbox;
+# status belongs to the updater service. They must exist before the containers start.
+prepare_control_dirs() {
+  mkdir -p control/inbox control/status 2>/dev/null || sudo mkdir -p control/inbox control/status
+  if [ "${EUID}" -eq 0 ]; then
+    chown root:root control control/status
+    chmod 755 control control/status
+  fi
+}
+
 BACKUP_DIR="$APP_DIR/backups"
 TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
 DB_BACKUP_DIR="$BACKUP_DIR/pre-upgrade-$TIMESTAMP"
@@ -146,6 +169,15 @@ fi
 
 if [ "$BEHIND" -eq 0 ]; then
   log "Grace Treasury is already up to date. No rebuild is necessary."
+  CURRENT_VERSION="$(git rev-parse --short HEAD)"
+  if ! grep -qx "APP_VERSION=$CURRENT_VERSION" .env; then
+    # Older installs don't record their version yet; Settings > Updates needs it.
+    set_env APP_VERSION "$CURRENT_VERSION"
+    prepare_control_dirs
+    log "Recorded the running version ($CURRENT_VERSION) for Settings > Updates."
+    docker_cmd compose up -d >/dev/null 2>&1 || true
+  fi
+  [ -x ./install-updater.sh ] && ./install-updater.sh || true
   echo
   echo "Current revision: $(git rev-parse --short HEAD)"
   echo
@@ -208,6 +240,10 @@ cp -p .env "$DB_BACKUP_DIR/.env"
 # The dump and .env copy hold everything (incl. secrets): readable by the owner only.
 chmod 700 "$DB_BACKUP_DIR"
 chmod 600 "$DB_BACKUP_DIR"/* 2>/dev/null || true
+# When the updater service (root) runs this, hand the safety backup to the install's owner.
+if [ "${EUID}" -eq 0 ] && [ "$REPO_OWNER" != "root" ]; then
+  chown -R "$REPO_OWNER": "$DB_BACKUP_DIR" 2>/dev/null || true
+fi
 
 # ------------------------------------------------------------
 # Fast-forward only
@@ -219,6 +255,10 @@ git pull --ff-only
 # ------------------------------------------------------------
 # Rebuild and restart
 # ------------------------------------------------------------
+
+# Record which version is running, for Settings > Updates.
+set_env APP_VERSION "$(git rev-parse --short HEAD)"
+prepare_control_dirs
 
 log "Rebuilding Grace Treasury..."
 if ! docker_cmd compose up -d --build; then
@@ -262,3 +302,6 @@ echo "MongoDB data remains in the existing Docker volume; this script does not r
 echo
 echo "Grace Treasury should now be available."
 echo
+
+# One-click updates from Settings > Updates (does nothing if the service is already running).
+[ -x ./install-updater.sh ] && ./install-updater.sh || true
