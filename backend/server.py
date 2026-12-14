@@ -2214,6 +2214,15 @@ async def treasurer_report_pdf(
     h_acc = ParagraphStyle("acc", parent=styles["Heading2"], fontName="Times-Bold", fontSize=13, textColor=navy, spaceBefore=14, spaceAfter=4)
     label = ParagraphStyle("label", parent=styles["Normal"], fontSize=10, textColor=brass, fontName="Helvetica-Bold", spaceBefore=6, spaceAfter=3)
     normal = ParagraphStyle("n", parent=styles["Normal"], fontSize=9)
+    # Table cells: text wraps inside its column instead of running into the next one.
+    cell_style = ParagraphStyle("cell", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=10.5)
+
+    def cell(text, indent=0):
+        text = str(text or "")
+        if not text:
+            return ""
+        style = cell_style if not indent else ParagraphStyle(f"cell{indent}", parent=cell_style, leftIndent=12 * indent)
+        return Paragraph(esc(text), style)
 
     elems = []
     church = report["church"]
@@ -2235,7 +2244,7 @@ async def treasurer_report_pdf(
         elems.append(Paragraph("Expenses", label))
         exp_data = [["Date", "Type", "Check #", "Payee", "Memo / Reason", "Amount"]]
         for e in acc["expenses"]:
-            exp_data.append([fmt_date(e["date"]), e.get("transaction_type") or "", e["check_number"] or "", e["payee"] or "", e["memo"] or "", money(e["amount"])])
+            exp_data.append([fmt_date(e["date"]), cell(e.get("transaction_type")), cell(e["check_number"]), cell(e["payee"]), cell(e["memo"]), money(e["amount"])])
         if len(exp_data) == 1:
             exp_data.append(["", "", "", "No expenses", "", ""])
         exp_data.append(["", "", "", "", "Total Expenses", money(acc["total_expenses"])])
@@ -2247,7 +2256,7 @@ async def treasurer_report_pdf(
         elems.append(Paragraph("Income", label))
         inc_data = [["Date", "Source", "Memo", "Amount"]]
         for i in acc["incomes"]:
-            inc_data.append([fmt_date(i["date"]), i["label"], i.get("memo", "") or "", money(i["amount"])])
+            inc_data.append([fmt_date(i["date"]), cell(i["label"]), cell(i.get("memo")), money(i["amount"])])
         if len(inc_data) == 1:
             inc_data.append(["", "No income", "", ""])
         inc_data.append(["", "", "Total Income", money(acc["total_income"])])
@@ -2287,7 +2296,7 @@ async def treasurer_report_pdf(
         elems.append(Paragraph("Income &amp; Expense by Category", h_acc))
         cat_data = [["Category", "Type", "Amount"]]
         for c in report["category_summary"]:
-            cat_data.append([c["category"], c["type"].title(), money(c["amount"])])
+            cat_data.append([cell(c["category"]), c["type"].title(), money(c["amount"])])
         tc = Table(cat_data, colWidths=[3.5 * inch, 2.0 * inch, 1.5 * inch])
         tc.setStyle(_table_style(navy, len(cat_data), total_row=False))
         elems.append(tc)
@@ -2296,7 +2305,7 @@ async def treasurer_report_pdf(
         elems.append(Paragraph("Fund Balances", h_acc))
         f_data = [["Fund", "Balance"]]
         for f in report["fund_balances"]:
-            f_data.append([("    " * f.get("depth", 0)) + f["name"], money(f["balance"])])
+            f_data.append([cell(f["name"], indent=f.get("depth", 0)), money(f["balance"])])
         tf = Table(f_data, colWidths=[5.0 * inch, 2.0 * inch])
         tf.setStyle(_table_style(navy, len(f_data), total_row=False))
         elems.append(tf)
@@ -2326,7 +2335,8 @@ def _table_style(navy, nrows, total_row=True):
         ("TOPPADDING", (0, 0), (-1, -1), 3.5),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
         ("LEFTPADDING", (0, 0), (-1, -1), 5),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+        ("VALIGN", (0, 1), (-1, -1), "TOP"),
     ]
     if total_row:
         style += [
