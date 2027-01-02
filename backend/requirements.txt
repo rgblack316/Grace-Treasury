@@ -10,6 +10,6 @@ pymongo==4.20.3
 APScheduler==3.11.4
 bcrypt==5.1.0
 PyJWT==2.15.1
-cryptography==50.0.2
+cryptography==51.0.1
 reportlab==5.2.0
 python-dotenv==1.2.5
